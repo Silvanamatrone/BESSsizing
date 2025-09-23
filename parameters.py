@@ -42,16 +42,22 @@ PV_param = {
 # Parametri batterie
 
 batt_param = {
+        "Potenza_nominale_sing": 100.0,      # kW
+        "Capacita_accumulo_nom_sing": 196.6,  # kWh
+        "DoD": 0.9,
+        "eta_charge": 0.95,
+        "eta_discharge": 0.95,
+        "costo_unitario_kWh": 300,  # €/kWh
+        "perc_manutenzione": 0.02,  # 2% annuo
         "Tensione_nominale": 645.0,          # Vdc
         "Potenza_nominale_accumulo": 500.0,  # kW
         "Potenza_nominale_inverter": 500.0,  # kW
         "Potenza_corto_circuito": 600.0,     # kW
-        "Capacita_accumulo_nominale": 983.0, # kWh (196,6 x 5)
+        "Capacita_accumulo_nominale": 983.0,  # kWh (196,6 x 5)
         "Cus": 983.0,                        # kWh (196,6 x 5)
         "Potenza_scarica_nominale": 500.0,   # kW
         "Inverter": "n. 5 HUAWEI LUNA2000-100KTL-M1",
         "Accumulo": "n. 5 HUAWEI LUNA2000-200KWH-2H1",
         "Convertitore_PCS": "n.5 HUAWEI LUNA2000-100KTL-M1",
-        "Potenza_nominale_sing": 100.0,      # kW
-        "Capacita_accumulo_nom_sing": 196.6  # kWh
-}
+
+        }
