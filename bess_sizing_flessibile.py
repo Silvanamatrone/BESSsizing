@@ -533,7 +533,7 @@ for picco_coperto_percentuale in sim_param['picco_coperto_percentuali']:
                 "Costo prelievo [€]": round(costo_prelievo, 2),
                 "Costo finale [€]": round(costo_finale, 2),
                 "Cicli_annuali": round(EFC_annual, 2),
-                #"LCOS": round(LCOS, 2),
+                "LCOS": round(LCOS, 2),
                 "ROI annuo medio [%]": round(ROI_percent, 2),
                 "IRR [%]": round(IRR_percent, 2),
                 "Payback period [anni]": payback,
@@ -545,9 +545,8 @@ for picco_coperto_percentuale in sim_param['picco_coperto_percentuali']:
                 "OPEX PV [€]": round(OPEX_PV, 2),
                 "Utilization batteria [%]": round(utilization * 100, 2),
                 "Copertura picchi [%]": round(copertura_picchi * 100, 2),
-                "Violazioni picco [#]": int(violazioni_picco),
-                "Violazioni picco [%]": round(percentuale_violazioni, 2),
-                "Energia non coperta [kWh]": round(energia_non_coperta, 2),
+                "Violazioni picco [#]": int(picchi_non_coperti),
+                "Violazioni picco [%]": round(copertura_picchi, 2),
             })
 
             df_risultati = pd.DataFrame(risultati)
