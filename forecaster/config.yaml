@@ -1,0 +1,21 @@
+data_opt:
+  n_back: 96
+  n_timesteps: 96
+  lag: 0
+  tr_per: 0.8
+  out_col: ["Carico_energia"]
+  features: ["month", "day", "hour", "minute"]
+  freq: 15
+  tr_days_step: 1
+
+model_opt:
+  lr: 0.0001
+  batch_size: 32
+  LSTM_num_hidden_units: 128
+  LSTM_layers: 2
+  epochs: 25
+  metrics: "mse"
+  patience: 5
+  validation_split: 0.2
+  model_path: "models/"
+  optimizer: "Adam"
