@@ -4,8 +4,11 @@ import matplotlib.pyplot as plt
 import matplotlib.dates as mdates
 from matplotlib.collections import LineCollection
 from matplotlib.lines import Line2D
+from matplotlib.ticker import FormatStrFormatter
 import configparser
 import numpy_financial as npf
+import locale
+from mpl_toolkits.mplot3d import Axes3D
 
 caso_studio = 'tesi'
 
@@ -138,57 +141,56 @@ def gestione_batteria_scenario_2(row, soc, E_usable, E_batt_max, batt_param, sim
     return E_carica_PV, E_carica_rete, E_scarica, Immissione, PV_usato, Prelievo, soc
 
 
-def gestione_batteria_scenario_3(row, soc, E_usable, E_batt_max, batt_param, sim_param):
-
+def gestione_batteria_scenario_3(row, soc_kwh, E_usable, E_batt_max, batt_param, sim_param):
     load = row['Carico_energia']
     pv = row['PV_aggr']
-    battery = row['battery_energy']
 
-    # =========================
-    # PV DIRECT SELF-CONSUMPTION
-    # =========================
     PV_usato = min(load, pv)
 
-    # surplus / deficit
     surplus_pv = max(pv - load, 0)
     deficit = max(load - pv, 0)
 
     # =========================
-    # BATTERY
+    # LIMITI FISICI
     # =========================
-    E_scarica = max(-battery, 0)
-
-    battery_charge = max(battery, 0)
+    soc_kwh = max(0, min(E_usable, soc_kwh))
 
     # =========================
-    # BATTERY CHARGE SOURCE
+    # SCARICA
     # =========================
-    E_carica_PV = min(surplus_pv, battery_charge)
-
-    E_carica_rete = max(battery_charge - E_carica_PV, 0)
-
-    # =========================
-    # GRID EXPORT
-    # =========================
-    Immissione = max(surplus_pv - E_carica_PV, 0)
+    E_scarica = min(deficit, soc_kwh, E_batt_max)
+    soc_kwh -= E_scarica / batt_param['eta_discharge']
 
     # =========================
-    # GRID IMPORT
+    # CARICA PV
     # =========================
-    Prelievo = max(deficit - E_scarica, 0) + E_carica_rete
+    spazio = E_usable - soc_kwh
+    E_carica_PV = min(surplus_pv, spazio, E_batt_max)
+    soc_kwh += E_carica_PV * batt_param['eta_charge']
 
-    # SOC
-    soc = row['soc'] * 100
+    surplus_pv -= E_carica_PV
+
+    # =========================
+    # IMMISSIONE
+    # =========================
+    Immissione = surplus_pv
+
+    # =========================
+    # PRELIEVO
+    # =========================
+    Prelievo = max(0, deficit - E_scarica)
 
     return (
         E_carica_PV,
-        E_carica_rete,
+        0.0,
         E_scarica,
         Immissione,
         PV_usato,
         Prelievo,
-        soc
+        soc_kwh
     )
+
+
 def gestione_batteria_scenario_4(row, soc, E_usable, E_batt_max, batt_param, sim_param):
     """
     Logica ibrida basata sul rank giornaliero:
@@ -220,7 +222,7 @@ def gestione_batteria_scenario_4(row, soc, E_usable, E_batt_max, batt_param, sim
 
     # --- Scarica batteria in fasce costose (rank basso) ---
     if carico_netto >= row['Soglia_picco'] and soc > 0:
-        E_scarica = min(carico_netto - row['Soglia_picco'],soc, E_batt_max)
+        E_scarica = min(carico_netto - row['Soglia_picco'], soc, E_batt_max)
         soc -= E_scarica / batt_param['eta_discharge']
 
     # --- Carica batteria da PV
@@ -249,6 +251,7 @@ def gestione_batteria_scenario_4(row, soc, E_usable, E_batt_max, batt_param, sim
     Prelievo = max(0, carico_netto - E_scarica) + E_carica_rete
 
     return E_carica_PV, E_carica_rete, E_scarica, Immissione, PV_usato, Prelievo, soc
+
 
 def reference_truth_layer(row, soc, E_usable, E_batt_max, batt_param, sim_param):
     E_carica_PV = 0.0
@@ -301,6 +304,8 @@ batt_param = {
     "C_EoL": config.getfloat("battery", "Capacita_residua_EoL"),
     "N_anni_EoL_calendar": config.getfloat("battery", "N_anni_EoL_calendar")
 }
+soc_min_limit = batt_param.get('SOC_min', 0.1)
+soc_max_limit = batt_param.get('SOC_max', 0.9)
 
 pv_param = {
     "pv_modulare": config.getboolean("pv", "pv_modulare"),
@@ -349,7 +354,7 @@ dati_bollette["Time"] = pd.to_datetime(
 funzioni_batteria = {
     1: gestione_batteria_scenario_1,
     2: gestione_batteria_scenario_2,
-    3: reference_truth_layer,
+    3: gestione_batteria_scenario_3,
     4: gestione_batteria_scenario_4
 }
 
@@ -436,7 +441,9 @@ for picco_coperto_percentuale in sim_param['picco_coperto_percentuali']:
                 df.at[i, 'Immissione'] = Immissione
                 df.at[i, 'Autoconsumo'] = PV_usato
                 df.at[i, 'Prelievo_rete'] = Prelievo
-                df.at[i, 'SOC'] = soc/E_usable*100
+                df.at[i, 'SOC'] = soc / E_usable * 100
+                #df.at[i, 'SOC'] = soc_kwh / E_usable * 100
+            df['E_carica'] = df['E_carica_PV'] + df['E_carica_rete']
             df.to_csv(f"risultati_{caso_studio}.csv")
 
             # =========================
@@ -445,135 +452,399 @@ for picco_coperto_percentuale in sim_param['picco_coperto_percentuali']:
 
             # --- Utilization batteria ---
             E_scaricata_tot = df['E_scarica'].sum()
-            giorni = (df['Time'].iloc[-1] - df['Time'].iloc[0]).days + 1
 
-            utilization = E_scaricata_tot / (E_usable * giorni) if E_usable > 0 else 0
+            giorni = (
+                             df['Time'].iloc[-1] - df['Time'].iloc[0]
+                     ).days + 1
 
-            baseline_peak = np.maximum(df['Carico_energia'] - df['Soglia_picco'], 0)
-
-            after_peak = np.maximum(df['Prelievo_rete'] - df['Soglia_picco'], 0)
-            # Energia totale dei picchi
-            energia_picchi_baseline = baseline_peak.sum()
-            energia_picchi_after = after_peak.sum()
-
-            # Copertura reale dei picchi
-            copertura_picchi = (
-                1 - energia_picchi_after / energia_picchi_baseline
-                if energia_picchi_baseline > 0 else 1
+            utilization = (
+                E_scaricata_tot / (E_usable * giorni)
+                if E_usable > 0 else 0
             )
-            # --- Calcolo costi e risparmi ---
-            df['Costo_baseline'] = df['Carico_energia'] * df['prezzo']  # Costo dell'energia senza PV e batteria
-            df['Costo_prelievo'] = df['Prelievo_rete'] * df['prezzo']  # Costo con PV + batteria
-            df['risparmio_autoconsumo'] = df['Autoconsumo'] * df['prezzo']  # Risparmio da autoconsumo FV
-            df['risparmio_carica_PV'] = df['E_carica_PV'] * df['prezzo_min_giornaliero']  # Risparmio da carica FV
-            df['costo_carica_rete'] = df['E_carica_rete'] * df['prezzo_min_giornaliero']
 
-            # Risparmio da energia spostata (peak shaving / arbitraggio)
-            df['risparmio_spostata'] = df['E_carica_rete'] * (df['prezzo_max_giornaliero'] - df['prezzo'])
+            # =========================
+            # Equivalent Full Cycles
+            # =========================
 
-            # Ricavi da immissione in rete
-            df['Ricavi_Immissione'] = df['Immissione'] * df['Prezzo_vendita']
+            EFC_total = (
+                E_scaricata_tot / E_usable
+                if E_usable > 0 else 0
+            )
 
-            # Risparmio totale
+            EFC_day = (
+                EFC_total / giorni
+                if giorni > 0 else 0
+            )
+
+            EFC_year = EFC_day * 365
+
+            # =========================
+            # Time utilization
+            # =========================
+
+            active_mask = (
+                    (df['E_carica'] > 0) |
+                    (df['E_scarica'] > 0)
+            )
+
+            time_utilization = (
+                active_mask.sum() / len(df)
+                if len(df) > 0 else 0
+            )
+
+            # =========================
+            # Energy throughput
+            # =========================
+
+            throughput = (
+                    df['E_carica'].sum() +
+                    df['E_scarica'].sum()
+            )
+
+            throughput_day = (
+                throughput / giorni
+                if giorni > 0 else 0
+            )
+
+            # =========================
+            # REQUIRED PEAK SHAVING
+            # =========================
+
+            # Picco che avresti senza batteria
+            peak_original = df['Carico_netto']
+
+            # Picco residuo con batteria
+            peak_rete = df['Prelievo_rete']
+
+            # Riduzione ottenuta
+            peak_removed = np.maximum(
+                peak_original - peak_rete,
+                0
+            ).sum()
+
+            # Riduzione richiesta fino alla soglia
+            peak_target = np.maximum(
+                peak_original - df['Soglia_picco'],
+                0
+            ).sum()
+
+            peak_shaving = min(
+                peak_removed / peak_target,
+                1
+            ) if peak_target > 0 else 0
+            # =========================
+            # Violazione soglia picco
+            # =========================
+
+            violazioni_picco = np.maximum(
+                df['Prelievo_rete'] - df['Soglia_picco'],
+                0
+            )
+
+            energia_violazioni_picco = violazioni_picco.sum()
+
+            peak_violation = (
+                energia_violazioni_picco /
+                df['Carico_energia'].sum()
+                if df['Carico_energia'].sum() > 0 else 0
+            )
+
+            # =========================
+            # COSTI E RISPARMI
+            # =========================
+
+            df['Costo_baseline'] = (
+                    df['Carico_energia'] *
+                    df['prezzo']
+            )
+
+            df['Costo_prelievo'] = (
+                    df['Prelievo_rete'] *
+                    df['prezzo']
+            )
+
+            df['risparmio_autoconsumo'] = (
+                    df['Autoconsumo'] *
+                    df['prezzo']
+            )
+
+            df['risparmio_carica_PV'] = (
+                    df['E_carica_PV'] *
+                    df['prezzo_min_giornaliero']
+            )
+
+            df['costo_carica_rete'] = (
+                    df['E_carica_rete'] *
+                    df['prezzo_min_giornaliero']
+            )
+
+            # arbitraggio / peak shaving economico
+            df['risparmio_spostata'] = (
+                    df['E_carica_rete'] *
+                    (
+                            df['prezzo_max_giornaliero']
+                            -
+                            df['prezzo']
+                    )
+            )
+
+            df['Ricavi_Immissione'] = (
+                    df['Immissione'] *
+                    df['Prezzo_vendita']
+            )
+
             df['risparmio_totale'] = (
-                    df['risparmio_autoconsumo'] +
-                    df['risparmio_carica_PV'] +
+                    df['risparmio_autoconsumo']
+                    +
+                    df['risparmio_carica_PV']
+                    +
                     df['risparmio_spostata']
             )
 
-            # Costo finale e risparmio rispetto al baseline
-            df['Costo_finale'] = df['Costo_prelievo'] - df['Ricavi_Immissione']
-            df['risparmio_baseline'] = df['Costo_baseline'] - df['Costo_finale']
+            df['Costo_finale'] = (
+                    df['Costo_prelievo']
+                    -
+                    df['Ricavi_Immissione']
+            )
 
-            # --- Aggregazioni ---
+            df['risparmio_baseline'] = (
+                    df['Costo_baseline']
+                    -
+                    df['Costo_finale']
+            )
+
+            # =========================
+            # AGGREGAZIONI
+            # =========================
+
             costo_baseline = df['Costo_baseline'].sum()
             costo_prelievo = df['Costo_prelievo'].sum()
+
             risparmio_autoconsumo = df['risparmio_autoconsumo'].sum()
             risparmio_carica_PV = df['risparmio_carica_PV'].sum()
             risparmio_spostata = df['risparmio_spostata'].sum()
+
             risparmio_totale = df['risparmio_totale'].sum()
+
             ricavi_immissione = df['Ricavi_Immissione'].sum()
+
             costo_finale = df['Costo_finale'].sum()
+
             risparmio_baseline = df['risparmio_baseline'].sum()
 
-            # --- CAPEX ---
-            CAPEX_PV = pv_param['pv_size'] * pv_param['costo_unitario_kW']
-            CAPEX_batt = E_nom_kWh * batt_param['costo_unitario_kWh']
-            CAPEX_totale = CAPEX_PV + CAPEX_batt
+            # =========================
+            # CAPEX / OPEX
+            # =========================
 
-            # --- OPEX annui ---
-            OPEX_PV = pv_param['pv_size'] * pv_param['costo_unitario_manutenzione_kW']
-            OPEX_batt = CAPEX_batt * batt_param['perc_manutenzione']
-            OPEX_totale = OPEX_PV + OPEX_batt
+            CAPEX_PV = (
+                    pv_param['pv_size'] *
+                    pv_param['costo_unitario_kW']
+            )
 
-            orizzonte_anni = int(sim_param['orizzonte_anni'])
+            CAPEX_batt = (
+                    E_nom_kWh *
+                    batt_param['costo_unitario_kWh']
+            )
 
-            # --- Aging batteria e PV ---
-            degrad_per_cycle = (1.0 - batt_param['C_EoL']) / batt_param['N_cicli_EoL']
-            degrad_per_year = (1.0 - batt_param['C_EoL']) / batt_param['N_anni_EoL_calendar']
-            degrad_PV_per_year = (1.0 - pv_param['P_EoL_PV']) / orizzonte_anni
+            CAPEX_totale = (
+                    CAPEX_PV +
+                    CAPEX_batt
+            )
 
-            # --- Inizializzazione liste e variabili ---
+            OPEX_PV = (
+                    pv_param['pv_size'] *
+                    pv_param['costo_unitario_manutenzione_kW']
+            )
+
+            OPEX_batt = (
+                    CAPEX_batt *
+                    batt_param['perc_manutenzione']
+            )
+
+            OPEX_totale = (
+                    OPEX_PV +
+                    OPEX_batt
+            )
+
+            # =========================
+            # AGING
+            # =========================
+
+            orizzonte_anni = int(
+                sim_param['orizzonte_anni']
+            )
+
+            degrad_per_cycle = (
+                                       1.0 - batt_param['C_EoL']
+                               ) / batt_param['N_cicli_EoL']
+
+            degrad_per_year = (
+                                      1.0 - batt_param['C_EoL']
+                              ) / batt_param['N_anni_EoL_calendar']
+
+            degrad_PV_per_year = (
+                                         1.0 - pv_param['P_EoL_PV']
+                                 ) / orizzonte_anni
+
             C_res_list = []
             P_res_list = []
+
             risparmio_totale_degradato_list = []
+
             flussi_cassa = [-CAPEX_totale]
+
             costi_attualizzati = 0
             energia_attualizzata = 0
+
             cumulato = 0
             payback = None
 
-            # --- Loop sugli anni ---
+            EFC_cum = 0
+
+            # =========================
+            # LOOP ANNI
+            # =========================
+
             for anno in range(1, orizzonte_anni + 1):
-                # --- Cycle aging ---
-                df_anno = df.copy()
-                df_anno['SOC_norm'] = df_anno['SOC']
-                soc_series = df_anno['SOC_norm'].to_numpy()
-                deltas = np.abs(np.diff(soc_series))
-                EFC_annual = np.sum(deltas) / 2.0
-                EFC_cum = EFC_annual * anno
-                degr_cycle = EFC_cum * degrad_per_cycle
 
-                # --- Calendar aging ---
-                degr_cal = degrad_per_year * anno
+                E_scaricata_annua = (
+                    df['E_scarica'].sum()
+                )
 
-                # --- Capacità residua batteria ---
-                C_res_annual = max(batt_param['C_EoL'], 1.0 - (degr_cycle + degr_cal))
-                C_res_list.append(C_res_annual)
+                EFC_annual = (
+                    E_scaricata_annua / E_usable
+                    if E_usable > 0 else 0
+                )
 
-                # --- Degrado PV ---
-                P_res_annual = max(pv_param['P_EoL_PV'], 1.0 - degrad_PV_per_year * anno)
-                P_res_list.append(P_res_annual)
+                EFC_cum += EFC_annual
 
-                # --- Risparmi degradati ---
-                risparmio_batt = (df['risparmio_spostata'] + df['risparmio_carica_PV']).sum()
-                risparmio_batt_degrad = risparmio_batt * C_res_annual
-                risparmio_pv = df['risparmio_autoconsumo'].sum()
-                risparmio_pv_degrad = risparmio_pv * P_res_annual
-                risparmio_totale_degradato = risparmio_batt_degrad + risparmio_pv_degrad
-                risparmio_totale_degradato_list.append(risparmio_totale_degradato)
+                degr_cycle = (
+                        EFC_cum *
+                        degrad_per_cycle
+                )
 
-                # --- Flussi di cassa (per IRR) ---
-                flussi_cassa.append(risparmio_totale_degradato - OPEX_totale)
+                degr_cal = (
+                        degrad_per_year *
+                        anno
+                )
 
-                # --- LCOS ---
-                E_scaricata_annua = df['E_scarica'].sum() * C_res_annual
-                costo_energia_rete_annua = (df['E_carica_rete'] * df['prezzo']).sum()
+                # degrado solo energetico
+                C_res_annual = max(
+                    batt_param['C_EoL'],
+                    1 -
+                    degr_cycle -
+                    degr_cal
+                )
+
+                C_res_list.append(
+                    C_res_annual
+                )
+
+                P_res_annual = max(
+                    pv_param['P_EoL_PV'],
+                    1 -
+                    degrad_PV_per_year *
+                    anno
+                )
+
+                P_res_list.append(
+                    P_res_annual
+                )
+
+                # risparmi degradati
+
+                risparmio_batt = (
+                        df['risparmio_spostata']
+                        +
+                        df['risparmio_carica_PV']
+                ).sum()
+
+                risparmio_batt_degrad = (
+                        risparmio_batt *
+                        C_res_annual
+                )
+
+                risparmio_pv_degrad = (
+                        df['risparmio_autoconsumo'].sum()
+                        *
+                        P_res_annual
+                )
+
+                risparmio_totale_degradato = (
+                        risparmio_batt_degrad
+                        +
+                        risparmio_pv_degrad
+                )
+
+                risparmio_totale_degradato_list.append(
+                    risparmio_totale_degradato
+                )
+
+                flussi_cassa.append(
+                    risparmio_totale_degradato
+                    -
+                    OPEX_totale
+                )
+
+                # LCOS
+
+                E_scaricata_annua_degradata = (
+                        df['E_scarica'].sum()
+                        *
+                        C_res_annual
+                )
+
+                costo_energia_rete_annua = (
+                        df['E_carica_rete']
+                        *
+                        df['prezzo']
+                ).sum()
 
                 if anno == 1:
-                    costi_attualizzati += (CAPEX_batt + OPEX_batt + costo_energia_rete_annua) / (
-                            1 + sim_param['discount_rate']) ** anno
+
+                    costi_attualizzati += (
+                                                  CAPEX_batt +
+                                                  OPEX_batt +
+                                                  costo_energia_rete_annua
+                                          ) / (
+                                                  1 + sim_param['discount_rate']
+                                          ) ** anno
+
                 else:
-                    costi_attualizzati += (OPEX_batt + costo_energia_rete_annua) / (
-                            1 + sim_param['discount_rate']) ** anno
 
-                energia_attualizzata += E_scaricata_annua / (1 + sim_param['discount_rate']) ** anno
+                    costi_attualizzati += (
+                                                  OPEX_batt +
+                                                  costo_energia_rete_annua
+                                          ) / (
+                                                  1 + sim_param['discount_rate']
+                                          ) ** anno
 
-                # --- Payback ---
+                energia_attualizzata += (
+                        E_scaricata_annua_degradata /
+                        (
+                                1 + sim_param['discount_rate']
+                        ) ** anno
+                )
+
+                # payback
+
                 if anno == 1:
-                    cumulato += risparmio_totale_degradato - OPEX_totale - CAPEX_totale
+
+                    cumulato += (
+                            risparmio_totale_degradato
+                            -
+                            OPEX_totale
+                            -
+                            CAPEX_totale
+                    )
+
                 else:
-                    cumulato += risparmio_totale_degradato - OPEX_totale
+
+                    cumulato += (
+                            risparmio_totale_degradato
+                            -
+                            OPEX_totale
+                    )
 
                 if payback is None and cumulato >= 0:
                     payback = anno
@@ -600,8 +871,8 @@ for picco_coperto_percentuale in sim_param['picco_coperto_percentuali']:
                 "Risparmio annuo [€]": round(risparmio_baseline, 2),
                 "Costo prelievo [€]": round(costo_prelievo, 2),
                 "Costo finale [€]": round(costo_finale, 2),
-                "Cicli_annuali": round(EFC_annual, 2),
-#                "LCOS": round(LCOS, 2),
+                "Cicli_annuali": round(EFC_year, 2),
+                "LCOS": round(LCOS, 2),
                 "ROI annuo medio [%]": round(ROI_percent, 2),
                 "IRR [%]": round(IRR_percent, 2),
                 "Payback period [anni]": payback,
@@ -612,8 +883,10 @@ for picco_coperto_percentuale in sim_param['picco_coperto_percentuali']:
                 "OPEX batteria [€]": round(OPEX_batt, 2),
                 "OPEX PV [€]": round(OPEX_PV, 2),
                 "Utilization batteria [%]": round(utilization * 100, 2),
-                "Copertura picchi [%]": round(copertura_picchi * 100, 2),
-                "Violazioni picco [%]": round((1 - copertura_picchi) * 100, 2)
+                "Peak shaving [%]": round(peak_shaving * 100, 2),
+                "Peak violation [%]": round(peak_violation * 100, 2),
+                "Time utilization [%]": round(time_utilization * 100, 2),
+                "Throughput giornaliero [kWh/day]": round(throughput_day, 2),
             })
 
             df_risultati = pd.DataFrame(risultati)
@@ -642,12 +915,14 @@ for i, picco in enumerate(picchi):
     plt.plot(subset["Numero moduli batterie"], subset["Risparmio annuo [€]"] / 1000,
              marker=markers[i % len(markers)], linestyle='-', linewidth=2,
              label=f"{int(picco)}%")
-plt.xlabel("Numero di Batterie", fontsize=12)
-plt.ylabel("Risparmio Costo Annuale (k€)", fontsize=12)
-plt.title("Risparmio Annuale vs Numero di Batterie", fontsize=14)
+plt.xlabel("Number of batteries", fontsize=12)
+plt.gca().yaxis.set_major_formatter(
+    FormatStrFormatter('%.3f')
+)
+plt.ylabel("Savings (k€)", fontsize=12)
 plt.xticks(n_bess_list)
 plt.grid(True, linestyle='--', alpha=0.5)
-plt.legend(title="Picco coperto", fontsize=10, title_fontsize=11)
+plt.legend(title="Shaved peak", fontsize=10, title_fontsize=11)
 plt.tight_layout()
 plt.savefig(
     f"immagini_presentazione/immagini_finali/risparmio_vs_BESS_{caso_studio}_Scenario_{scenario}_PV_{numero_PV}.png")
@@ -660,8 +935,11 @@ for i, n_bess in enumerate(n_bess_list):
     plt.plot(subset["Picco coperto [%]"], subset["Risparmio annuo [€]"] / 1000,
              marker=markers[i % len(markers)], linestyle='-', linewidth=2,
              label=f"{n_bess} ")
+plt.gca().yaxis.set_major_formatter(
+    FormatStrFormatter('%.3f')
+)
 plt.xlabel("Shaved peak (%)", fontsize=12)
-plt.ylabel("Cost saving (k€)", fontsize=12)
+plt.ylabel("Savings (k€)", fontsize=12)
 plt.grid(True, linestyle='--', alpha=0.5)
 plt.legend(title="Number of BESSs", fontsize=10, title_fontsize=11)
 plt.tight_layout()
@@ -669,11 +947,351 @@ plt.savefig(
     f"immagini_presentazione/immagini_finali/risparmio_vs_soglia_{caso_studio}_Scenario_{scenario}_PV_{numero_PV}.png")
 plt.show()
 
+
+# Pivot della tabella
+pivot = df_risultati.pivot(
+    index="Picco coperto [%]",
+    columns="Numero moduli batterie",
+    values="Risparmio annuo [€]"
+) / 1000   # k€
+
+# Coordinate
+X, Y = np.meshgrid(pivot.columns, pivot.index)
+Z = pivot.values
+
+fig = plt.figure(figsize=(10,7))
+ax = fig.add_subplot(111, projection='3d')
+
+surf = ax.plot_surface(
+    X, Y, Z,
+    cmap='viridis',
+    alpha=0.75,
+    edgecolor='none'
+)
+
+ax.scatter(
+    X, Y, Z,
+    color='black',
+    s=35
+)
+
+fig.colorbar(surf, pad=0.1, label="Savings (k€)")
+
+ax.set_xlabel("Number of batteries")
+ax.set_ylabel("Shaved peak (%)")
+ax.set_zlabel("Savings (k€)")
+
+ax.view_init(28, -50)
+
+plt.tight_layout()
+plt.show()
+
+# Pivot table
+pivot = df_risultati.pivot(
+    index="Picco coperto [%]",
+    columns="Numero moduli batterie",
+    values="Peak shaving [%]"
+)
+
+X, Y = np.meshgrid(pivot.columns, pivot.index)
+Z = pivot.values
+
+fig = plt.figure(figsize=(10,7))
+ax = fig.add_subplot(111, projection='3d')
+
+surf = ax.plot_surface(
+    X, Y, Z,
+    cmap='viridis',
+    edgecolor='none',
+    alpha=0.8
+)
+
+ax.scatter(X, Y, Z, color='black', s=35)
+
+ax.set_xlabel("Number of batteries")
+ax.set_ylabel("Shaved peak (%)")
+ax.set_zlabel("Peak coverage (%)")
+
+fig.colorbar(surf, shrink=0.6, aspect=12, label="Peak coverage (%)")
+
+ax.view_init(elev=28, azim=-50)
+
+plt.tight_layout()
+
+plt.savefig(
+    f"immagini_presentazione/immagini_finali/coverage_3D_{caso_studio}_Scenario_{scenario}_PV_{numero_PV}.png",
+    dpi=300
+)
+
+plt.show()
+
+pivot = df_risultati.pivot(
+    index="Picco coperto [%]",
+    columns="Numero moduli batterie",
+    values="LCOS"
+)
+
+X, Y = np.meshgrid(pivot.columns, pivot.index)
+Z = pivot.values
+
+fig = plt.figure(figsize=(10,7))
+ax = fig.add_subplot(111, projection='3d')
+
+surf = ax.plot_surface(
+    X, Y, Z,
+    cmap='plasma',
+    edgecolor='none',
+    alpha=0.8
+)
+
+ax.scatter(X, Y, Z, color='black', s=35)
+
+ax.set_xlabel("Number of batteries")
+ax.set_ylabel("Shaved peak (%)")
+ax.set_zlabel("LCOS (€/kWh)")
+
+fig.colorbar(surf, shrink=0.6, aspect=12, label="LCOS (€/kWh)")
+
+ax.view_init(elev=28, azim=-50)
+
+plt.tight_layout()
+
+plt.savefig(
+    f"immagini_presentazione/immagini_finali/LCOS_3D_{caso_studio}_Scenario_{scenario}_PV_{numero_PV}.png",
+    dpi=300
+)
+
+plt.show()
+
+pivot = df_risultati.pivot(
+    index="Picco coperto [%]",
+    columns="Numero moduli batterie",
+    values="Utilization batteria [%]"
+)
+
+X, Y = np.meshgrid(pivot.columns, pivot.index)
+Z = pivot.values
+
+fig = plt.figure(figsize=(10,7))
+ax = fig.add_subplot(111, projection='3d')
+
+surf = ax.plot_surface(
+    X, Y, Z,
+    cmap='cividis',
+    edgecolor='none',
+    alpha=0.8
+)
+
+ax.scatter(X, Y, Z, color='black', s=35)
+
+ax.set_xlabel("Number of batteries")
+ax.set_ylabel("Shaved peak (%)")
+ax.set_zlabel("Utilization (%)")
+
+fig.colorbar(surf, shrink=0.6, aspect=12, label="Utilization (%)")
+
+ax.view_init(elev=28, azim=-50)
+
+plt.tight_layout()
+
+plt.savefig(
+    f"immagini_presentazione/immagini_finali/utilization_3D_{caso_studio}_Scenario_{scenario}_PV_{numero_PV}.png",
+    dpi=300
+)
+
+plt.show()
+
+
+# Pivot table
+pivot = df_risultati.pivot(
+    index="Picco coperto [%]",
+    columns="Numero moduli batterie",
+    values="Risparmio annuo [€]"
+) / 1000   # Convert to k€
+
+# Meshgrid
+X, Y = np.meshgrid(pivot.columns, pivot.index)
+Z = pivot.values
+
+# Figure
+fig = plt.figure(figsize=(10,7))
+ax = fig.add_subplot(111, projection='3d')
+
+# Surface
+surf = ax.plot_surface(
+    X,
+    Y,
+    Z,
+    cmap='viridis',
+    edgecolor='none',
+    alpha=0.8
+)
+
+# Experimental points
+ax.scatter(
+    X,
+    Y,
+    Z,
+    color='black',
+    s=35
+)
+
+# Labels
+ax.set_xlabel("Number of batteries")
+ax.set_ylabel("Shaved peak (%)")
+ax.set_zlabel("Annual savings (k€)")
+
+# Camera angle (same as the other figures)
+ax.view_init(elev=25, azim=-55)
+
+# Aspect ratio
+ax.set_box_aspect((1.2, 1, 0.8))
+
+# Colorbar
+fig.colorbar(
+    surf,
+    shrink=0.6,
+    aspect=12,
+    label="Annual savings (k€)"
+)
+
+plt.tight_layout()
+
+plt.savefig(
+    f"immagini_presentazione/immagini_finali/savings_3D_{caso_studio}_Scenario_{scenario}_PV_{numero_PV}.png",
+    dpi=300,
+    bbox_inches="tight"
+)
+
+plt.show()
+
+# --- 3. Copertura vs n_BESS per diverse soglie ---
+plt.figure(figsize=(10, 6))
+markers = ["o", "s", "D", "^", "v", "<", ">", "p"]
+for i, picco in enumerate(picchi):
+    subset = df_risultati[df_risultati["Picco coperto [%]"] == picco]
+    plt.plot(subset["Numero moduli batterie"], subset["Peak shaving [%]"],
+             marker=markers[i % len(markers)], linestyle='-', linewidth=2,
+             label=f"{int(picco)}%")
+plt.xlabel("Number of batteries", fontsize=12)
+plt.gca().yaxis.set_major_formatter(
+    FormatStrFormatter('%.2f')
+)
+plt.ylabel("Peaks coverage (k€)", fontsize=12)
+plt.xticks(n_bess_list)
+plt.grid(True, linestyle='--', alpha=0.5)
+plt.legend(title="Shaved peak", fontsize=10, title_fontsize=11)
+plt.tight_layout()
+plt.savefig(
+    f"immagini_presentazione/immagini_finali/coverage_vs_BESS_{caso_studio}_Scenario_{scenario}_PV_{numero_PV}.png")
+plt.show()
+
+# --- 4. Copertura picchi vs Soglia per diversi n_BESS ---
+plt.figure(figsize=(10, 6))
+for i, n_bess in enumerate(n_bess_list):
+    subset = df_risultati[df_risultati["Numero moduli batterie"] == n_bess]
+    plt.plot(subset["Picco coperto [%]"], subset["Peak shaving [%]"],
+             marker=markers[i % len(markers)], linestyle='-', linewidth=2,
+             label=f"{n_bess} ")
+plt.gca().yaxis.set_major_formatter(
+    FormatStrFormatter('%.2f')
+)
+plt.xlabel("Shaved peak (%)", fontsize=12)
+plt.ylabel("Peaks coverage (k€)", fontsize=12)
+plt.grid(True, linestyle='--', alpha=0.5)
+plt.legend(title="Number of BESSs", fontsize=10, title_fontsize=11)
+plt.tight_layout()
+plt.savefig(
+    f"immagini_presentazione/immagini_finali/coverage_vs_soglia_{caso_studio}_Scenario_{scenario}_PV_{numero_PV}.png")
+plt.show()
+
+# --- 5. LCOS vs n_BESS per diverse soglie ---
+plt.figure(figsize=(10, 6))
+markers = ["o", "s", "D", "^", "v", "<", ">", "p"]
+for i, picco in enumerate(picchi):
+    subset = df_risultati[df_risultati["Picco coperto [%]"] == picco]
+    plt.plot(subset["Numero moduli batterie"], subset["LCOS"],
+             marker=markers[i % len(markers)], linestyle='-', linewidth=2,
+             label=f"{int(picco)}%")
+plt.xlabel("Number of batteries", fontsize=12)
+plt.gca().yaxis.set_major_formatter(
+    FormatStrFormatter('%.2f')
+)
+plt.ylabel("LCOS (k€/kWh)", fontsize=12)
+plt.xticks(n_bess_list)
+plt.grid(True, linestyle='--', alpha=0.5)
+plt.legend(title="Shaved peak", fontsize=10, title_fontsize=11)
+plt.tight_layout()
+plt.savefig(
+    f"immagini_presentazione/immagini_finali/LCOS_vs_BESS_{caso_studio}_Scenario_{scenario}_PV_{numero_PV}.png")
+plt.show()
+
+# --- 6. LCOS picchi vs Soglia per diversi n_BESS ---
+plt.figure(figsize=(10, 6))
+for i, n_bess in enumerate(n_bess_list):
+    subset = df_risultati[df_risultati["Numero moduli batterie"] == n_bess]
+    plt.plot(subset["Picco coperto [%]"], subset["LCOS"],
+             marker=markers[i % len(markers)], linestyle='-', linewidth=2,
+             label=f"{n_bess} ")
+plt.gca().yaxis.set_major_formatter(
+    FormatStrFormatter('%.2f')
+)
+plt.xlabel("Shaved peak (%)", fontsize=12)
+plt.ylabel("LCOS (€/kWh)", fontsize=12)
+plt.grid(True, linestyle='--', alpha=0.5)
+plt.legend(title="Number of BESSs", fontsize=10, title_fontsize=11)
+plt.tight_layout()
+plt.savefig(
+    f"immagini_presentazione/immagini_finali/LCOS_vs_soglia_{caso_studio}_Scenario_{scenario}_PV_{numero_PV}.png")
+plt.show()
+
+# --- 7. Utilization vs n_BESS per diverse soglie ---
+plt.figure(figsize=(10, 6))
+markers = ["o", "s", "D", "^", "v", "<", ">", "p"]
+for i, picco in enumerate(picchi):
+    subset = df_risultati[df_risultati["Picco coperto [%]"] == picco]
+    plt.plot(subset["Numero moduli batterie"], subset["Utilization batteria [%]"],
+             marker=markers[i % len(markers)], linestyle='-', linewidth=2,
+             label=f"{int(picco)}%")
+plt.xlabel("Number of batteries", fontsize=12)
+plt.gca().yaxis.set_major_formatter(
+    FormatStrFormatter('%.2f')
+)
+plt.ylabel("Utilization (%)", fontsize=12)
+plt.xticks(n_bess_list)
+plt.grid(True, linestyle='--', alpha=0.5)
+plt.legend(title="Shaved peak", fontsize=10, title_fontsize=11)
+plt.tight_layout()
+plt.savefig(
+    f"immagini_presentazione/immagini_finali/utilization_vs_BESS_{caso_studio}_Scenario_{scenario}_PV_{numero_PV}.png")
+plt.show()
+
+# --- 8. Copertura picchi vs Soglia per diversi n_BESS ---
+plt.figure(figsize=(10, 6))
+for i, n_bess in enumerate(n_bess_list):
+    subset = df_risultati[df_risultati["Numero moduli batterie"] == n_bess]
+    plt.plot(subset["Picco coperto [%]"], subset["Utilization batteria [%]"],
+             marker=markers[i % len(markers)], linestyle='-', linewidth=2,
+             label=f"{n_bess} ")
+plt.gca().yaxis.set_major_formatter(
+    FormatStrFormatter('%.2f')
+)
+plt.xlabel("Shaved peak (%)", fontsize=12)
+plt.ylabel("Utilization (%)", fontsize=12)
+plt.grid(True, linestyle='--', alpha=0.5)
+plt.legend(title="Number of BESSs", fontsize=10, title_fontsize=11)
+plt.tight_layout()
+plt.savefig(
+    f"immagini_presentazione/immagini_finali/utilization_vs_soglia_{caso_studio}_Scenario_{scenario}_PV_{numero_PV}.png")
+plt.show()
+
+
+locale.setlocale(locale.LC_TIME, 'en_US.UTF-8')
 df['AnnoMese'] = df['Time'].dt.to_period('M')
 
 colors_map = {1: 'tomato', 2: 'gold', 3: 'skyblue'}
 legend_elements = [
-    Line2D([0], [0], color=colors_map[i], lw=2, label=f'Carico Fascia {i}')
+    Line2D([0], [0], color=colors_map[i], lw=2, label=f'Load Fascia {i}')
     for i in [1, 2, 3]
 ]
 
@@ -700,9 +1318,9 @@ for periodo, gruppo in df.groupby('AnnoMese'):
     # --- Carico netto al netto del PV ---
     df_plot['Carico_netto_PV'] = df_plot['Carico_energia']
     if 'PV_aggr' in df_plot.columns:
-       df_plot['Carico_netto_PV'] -= df_plot['PV_aggr']
+        df_plot['Carico_netto_PV'] -= df_plot['PV_aggr']
     ax.plot(df_plot.index, df_plot['Carico_netto_PV'],
-           color='green', linewidth=2, label='Carico netto')
+            color='green', linewidth=2, label='Net Load')
 
     # --- Carico finale con batteria ---
     # if 'E_scarica' in df_plot.columns and 'E_carica' in df_plot.columns:
@@ -729,12 +1347,12 @@ for periodo, gruppo in df.groupby('AnnoMese'):
     # --- Immissione ---
     if 'Immissione' in df_plot.columns:
         ax.plot(df_plot.index, -df_plot['Immissione'], color='blue', linestyle='-', linewidth=2,
-                label='Immissione')
+                label='Grid Immission')
 
     # --- Soglia giornaliera ---
     if 'Soglia_picco' in df_plot.columns:
         ax.plot(df_plot.index, df_plot['Soglia_picco'],
-                color='orange', linestyle='-.', label='Soglia giornaliera')
+                color='orange', linestyle='-.', label='Daily threshold')
         soglia = df_plot['Soglia_picco'].values
     else:
         soglia = np.zeros(len(df_plot))
@@ -742,21 +1360,21 @@ for periodo, gruppo in df.groupby('AnnoMese'):
     # --- Energia scaricata/caricata ---
     if 'E_scarica' in df_plot.columns:
         ax.fill_between(df_plot.index, soglia, soglia + df_plot['E_scarica'],
-                        color='red', alpha=0.3, label='Energia scaricata BESS')
+                        color='red', alpha=0.3, label='Discharge Energy')
     if 'E_carica' in df_plot.columns:
         ax.fill_between(df_plot.index, soglia, soglia - df_plot['E_carica'],
-                        color='green', alpha=0.3, label='Energia caricata BESS')
+                        color='green', alpha=0.3, label='Charged Energy')
 
     if 'Prelievo_rete' in df_plot.columns:
         ax.plot(df_plot.index, df_plot['Prelievo_rete'],
-                        color='purple', linestyle='-', label='prelievo')
+                color='purple', linestyle='-', label='Grid Import')
 
     # --- Asse principale ---
     ax.set_xlim(df_plot.index.min(), df_plot.index.max())
     ax.xaxis.set_major_locator(mdates.DayLocator(interval=2))
     ax.xaxis.set_major_formatter(mdates.DateFormatter('%d %b'))
-    ax.set_ylabel("Energia [kWh]")
-    ax.set_title(f"Andamento carico - {n_BESS} moduli - picco coperto {picco_coperto_percentuale} % - {periodo}")
+    ax.set_ylabel("Energy [kWh]")
+    #ax.set_title(f"Andamento carico - {n_BESS} moduli - picco coperto {picco_coperto_percentuale} % - {periodo}")
 
     # --- Legenda corretta ---
     handles, labels = ax.get_legend_handles_labels()
@@ -768,16 +1386,20 @@ for periodo, gruppo in df.groupby('AnnoMese'):
 
     # SUBPLOT del SOC%
     if 'SOC' in df_plot.columns:
-        df_plot['SOC_%'] = df_plot['SOC']  # (df_plot['SOC'] / E_bess_max) * 100
-        ax2.plot(df_plot.index, df_plot['SOC_%'],
-                 color='purple', linewidth=2, label='SoC [%]')
+        df_plot['SOC_scaled'] = 10 + (df_plot['SOC'] / 100) * 80
+
+        ax2.plot(df_plot.index, df_plot['SOC'],
+                 color='purple', linewidth=2, label='SoC')
+
         ax2.set_ylabel("SoC [%]")
         ax2.set_ylim(0, 100)
         ax2.legend(fontsize=12, loc='upper right')
 
     # --- X shared ---
     fig.autofmt_xdate()
-    ax2.set_xlabel("Tempo 15'")
+    ax2.set_xlabel("Time 15'")
 
     plt.tight_layout()
+    plt.savefig(
+        f"immagini_presentazione/immagini_finali/operation_{caso_studio}_Scenario_{scenario}_PV_{numero_PV}_{periodo}.png")
     plt.show()
